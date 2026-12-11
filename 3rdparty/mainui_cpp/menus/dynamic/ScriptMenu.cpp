@@ -419,8 +419,11 @@ void CMenuScriptConfig::_Init( void )
 			editable->SetSize( 300, 32 );
 
 		editable->iFlags |= QMF_NOTIFY;
-		// editable->szName = var->name;
-		editable->szStatusText = var->desc;
+		// The .scr description token is the item's label (often a
+		// localized "#key"); show it localized instead of leaving
+		// every row unlabeled and leaking raw keys as status text.
+		editable->szName = L( var->desc );
+		editable->szStatusText = ( var->type == T_BOOL ) ? "" : L( var->desc );
 		editable->SetCharSize( QM_SMALLFONT );
 		editable->LinkCvar( var->name, cvarType );
 		editable->iFlags &= ~(QMF_GRAYED|QMF_INACTIVE|QMF_MOUSEONLY);
