@@ -40,11 +40,12 @@ public:
 	CMenuScriptConfigPage();
 	~CMenuScriptConfigPage() override;
 
-	bool IsItemFits( CMenuEditable &item );
-	void PrepareItem( CMenuEditable &item );
+	bool IsItemFits( CMenuEditable &item, int iAboveHeight );
+	void PrepareItem( CMenuEditable &item, int iAboveHeight );
 	void Save();
 
 private:
+	int GetTopExtra( int iAboveHeight ) const;
 	int m_iCurrentHeight;
 	int m_iPadding;
 };
@@ -104,15 +105,32 @@ CMenuScriptConfigPage::~CMenuScriptConfigPage()
 	}
 }
 
-bool CMenuScriptConfigPage::IsItemFits(CMenuEditable &item)
+// SpinControl and Field draw their label above the box (at
+// pos.y - 1.5 * charHeight), so layout must reserve that space or
+// the label lands on top of the previous row. The normal padding
+// after the previous item already covers part of it.
+int CMenuScriptConfigPage::GetTopExtra( int iAboveHeight ) const
 {
-	if( m_iCurrentHeight + item.size.h + m_iPadding >= size.h )
+	if( iAboveHeight <= 0 )
+		return 0;
+
+	if( m_iCurrentHeight <= 0 )
+		return iAboveHeight;
+
+	int extra = iAboveHeight - m_iPadding;
+	return extra > 0 ? extra : 0;
+}
+
+bool CMenuScriptConfigPage::IsItemFits(CMenuEditable &item, int iAboveHeight)
+{
+	if( m_iCurrentHeight + GetTopExtra( iAboveHeight ) + item.size.h + m_iPadding >= size.h )
 		return false;
 	return true;
 }
 
-void CMenuScriptConfigPage::PrepareItem(CMenuEditable &item)
+void CMenuScriptConfigPage::PrepareItem(CMenuEditable &item, int iAboveHeight)
 {
+	m_iCurrentHeight += GetTopExtra( iAboveHeight );
 	item.SetCoord( 0, m_iCurrentHeight );
 	m_iCurrentHeight += item.size.h + m_iPadding;
 }
@@ -422,15 +440,25 @@ void CMenuScriptConfig::_Init( void )
 		// The .scr description token is the item's label (often a
 		// localized "#key"); show it localized instead of leaving
 		// every row unlabeled and leaking raw keys as status text.
+		// Status text stays empty: the label already carries it
+		// (checkboxes would repeat it, spins would duplicate it).
 		editable->szName = L( var->desc );
-		editable->szStatusText = ( var->type == T_BOOL ) ? "" : L( var->desc );
+		editable->szStatusText = "";
 		editable->SetCharSize( QM_SMALLFONT );
+
+		// Spin/Field labels are drawn above the box, unlike the
+		// checkbox label which sits beside it: reserve the label
+		// space (1.5 * char height, plus a small gap above it) so
+		// it does not overlap the previous row.
+		int iAboveHeight = 0;
+		if( var->type != T_BOOL && editable->szName && editable->szName[0] )
+			iAboveHeight = (int)( editable->GetCharSize() * 1.5f ) + 6;
 		editable->LinkCvar( var->name, cvarType );
 		editable->iFlags &= ~(QMF_GRAYED|QMF_INACTIVE|QMF_MOUSEONLY);
 		editable->Show();
 
 		// create new page
-		if( !page->IsItemFits( *editable ) )
+		if( !page->IsItemFits( *editable, iAboveHeight ) )
 		{
 			page = new CMenuScriptConfigPage;
 			page->Hide();
@@ -441,7 +469,7 @@ void CMenuScriptConfig::_Init( void )
 			m_iPagesCount++;
 		}
 
-		page->PrepareItem( *editable );
+		page->PrepareItem( *editable, iAboveHeight );
 		page->AddItem( editable );
 	}
 
