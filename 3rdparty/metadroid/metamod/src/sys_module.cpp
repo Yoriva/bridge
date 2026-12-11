@@ -1,0 +1,291 @@
+#include "precompiled.h"
+#include <android/dlext.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <string.h>
+#include <sys/types.h>
+
+static const char *module_dir()
+{
+	static char dir[260];
+	static char cached[260];
+	static int init = -1;
+
+	if (init < 0) {
+		init = 0;
+		Dl_info info;
+		if (dladdr((void *)module_dir, &info) && info.dli_fname) {
+			Q_strlcpy(dir, info.dli_fname);
+			char *slash = strrchr(dir, '/');
+			if (slash) *slash = '\0';
+			else dir[0] = '\0';
+			Q_strlcpy(cached, dir);
+		} else {
+			cached[0] = '\0';
+		}
+	}
+	return cached;
+}
+
+const module_handle_t CSysModule::INVALID_HANDLE = (module_handle_t)0;
+
+CSysModule::CSysModule() : m_handle(INVALID_HANDLE), m_base(0), m_size(0), m_free(true)
+{
+}
+
+bool CSysModule::is_opened() const
+{
+	return m_handle != INVALID_HANDLE;
+}
+
+#ifdef _WIN32
+module_handle_t CSysModule::load(void *addr)
+
+{
+	MEMORY_BASIC_INFORMATION mem;
+	if (!VirtualQuery(addr, &mem, sizeof(mem)))
+		return INVALID_HANDLE;
+
+	if (mem.State != MEM_COMMIT)
+		return INVALID_HANDLE;
+
+	if (!mem.AllocationBase)
+		return INVALID_HANDLE;
+
+	IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)mem.AllocationBase;
+	IMAGE_NT_HEADERS *pe = (IMAGE_NT_HEADERS *)((uintptr_t)dos + (uintptr_t)dos->e_lfanew);
+
+	if (pe->Signature != IMAGE_NT_SIGNATURE)
+		return INVALID_HANDLE;
+
+	m_free = false;
+	m_base = (uintptr_t)mem.AllocationBase;
+	m_size = (size_t)pe->OptionalHeader.SizeOfImage;
+
+	GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCTSTR>(addr), &m_handle);
+	return m_handle;
+}
+
+module_handle_t CSysModule::find(void *addr)
+{
+	module_handle_t hHandle = INVALID_HANDLE;
+	if (!GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCTSTR>(addr), &hHandle)) {
+		return INVALID_HANDLE;
+	}
+
+	return hHandle;
+}
+
+module_handle_t CSysModule::load(const char *filepath)
+{
+	if (!m_handle) {
+		m_handle = LoadLibrary(filepath);
+		if (m_handle) m_free = true;
+
+		MODULEINFO module_info;
+		if (GetModuleInformation(GetCurrentProcess(), m_handle, &module_info, sizeof(module_info))) {
+			m_base = (uintptr_t)module_info.lpBaseOfDll;
+			m_size = module_info.SizeOfImage;
+		}
+	}
+
+	return m_handle;
+}
+
+bool CSysModule::unload()
+{
+	if (m_handle == INVALID_HANDLE) {
+		return false;
+	}
+
+	bool ret = true;
+	if (m_free) {
+		ret = FreeLibrary(m_handle) != ERROR;
+	}
+
+	m_handle = INVALID_HANDLE;
+	m_base = 0;
+	m_size = 0;
+
+	return ret;
+}
+
+void *CSysModule::getsym(const char *name) const
+{
+	return m_handle ? GetProcAddress(m_handle, name) : nullptr;
+}
+#else
+
+static ElfW(Addr) dlsize(void *base)
+{
+	ElfW(Ehdr) *ehdr;
+	ElfW(Phdr) *phdr;
+	ElfW(Addr) end;
+
+	ehdr = (ElfW(Ehdr) *)base;
+
+	// Find the first program header
+	phdr = (ElfW(Phdr)*)((ElfW(Addr))ehdr + ehdr->e_phoff);
+
+	// Find the final PT_LOAD segment's extent
+	for (int i = 0; i < ehdr->e_phnum; ++i)
+		if (phdr[i].p_type == PT_LOAD)
+			end = phdr[i].p_vaddr + phdr[i].p_memsz;
+
+	// The start (virtual) address is always zero, so just return end.
+	return end;
+}
+
+module_handle_t CSysModule::load(void *addr)
+{
+	Dl_info dlinfo;
+	if ((!dladdr(addr, &dlinfo) && !dlinfo.dli_fbase) || !dlinfo.dli_fname) {
+		return INVALID_HANDLE;
+	}
+
+	m_free = false;
+	m_base = (uintptr_t)dlinfo.dli_fbase;
+	m_size = (size_t)dlsize(dlinfo.dli_fbase);
+
+	m_handle = dlopen(dlinfo.dli_fname, RTLD_NOW | RTLD_NOLOAD);
+	return m_handle;
+}
+
+module_handle_t CSysModule::find(void *addr)
+{
+	Dl_info dlinfo;
+	if ((!dladdr(addr, &dlinfo) && !dlinfo.dli_fbase) || !dlinfo.dli_fname) {
+		return INVALID_HANDLE;
+	}
+
+	module_handle_t hHandle = INVALID_HANDLE;
+	if (!(hHandle = dlopen(dlinfo.dli_fname, RTLD_NOW | RTLD_NOLOAD))) {
+		return INVALID_HANDLE;
+	}
+
+	return hHandle;
+}
+
+module_handle_t CSysModule::load(const char *filepath)
+{
+	if (!m_handle) {
+#ifndef RTLD_DEEPBIND
+#define RTLD_DEEPBIND 0
+#endif
+#ifndef RTLD_NOLOAD
+#define RTLD_NOLOAD 0
+#endif
+		m_handle = dlopen(filepath, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+#ifdef __ANDROID__
+		if (!m_handle) {
+			const char *base = strrchr(filepath, '/');
+			base = base ? base + 1 : filepath;
+			const char *mdir = module_dir();
+			if (mdir && *mdir) {
+				char cand[512];
+				Q_snprintf(cand, sizeof cand, "%s/%s", mdir, base);
+				m_handle = dlopen(cand, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+				if (m_handle) META_CONS("metadroid: dlopen('%s') via module dir OK", cand);
+			}
+			if (!m_handle) {
+				META_CONS("metadroid: dlopen('%s/%s') via module dir FAILED: %s", mdir, base, dlerror());
+			}
+		}
+		if (!m_handle) {
+			int fd = open(filepath, O_RDONLY | O_CLOEXEC);
+			if (fd >= 0) {
+				android_dlextinfo info;
+				memset(&info, 0, sizeof info);
+				info.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
+				info.library_fd = fd;
+				m_handle = android_dlopen_ext(filepath, RTLD_NOW | RTLD_LOCAL, &info);
+				META_CONS("metadroid: android_dlopen_ext FD=%d handle=%p %s", fd, m_handle, m_handle ? "OK" : dlerror());
+				close(fd);
+			} else {
+				META_CONS("metadroid: open('%s') FAILED: %s", filepath, strerror(errno));
+			}
+		}
+#endif
+		if (m_handle) m_free = true;
+
+		char buf[1024], dummy[1024], path[260];
+		Q_sprintf(buf, "/proc/%i/maps", getpid());
+
+		FILE* fp = fopen(buf, "r");
+
+		while (fp && fgets(buf, sizeof buf, fp)) {
+			uintptr_t start = 0, end = 0;
+
+			int args = sscanf(buf, "%lx-%lx %128s %128s %128s %128s %255s", &start, &end, dummy, dummy, dummy, dummy, path);
+			if (args != 7) {
+				continue;
+			}
+
+			if (!Q_stricmp(path, filepath)) {
+				m_base = start;
+				m_size = end - start;
+				break;
+			}
+		}
+
+		if (fp)
+			fclose(fp);
+	}
+
+	return m_handle;
+}
+
+bool CSysModule::unload()
+{
+	if (m_handle == INVALID_HANDLE) {
+		return false;
+	}
+
+	bool ret = true;
+	if (m_free) {
+		ret = dlclose(m_handle) == 0;
+	}
+
+	m_handle = INVALID_HANDLE;
+	m_base = 0;
+	m_size = 0;
+
+	return ret;
+}
+
+void* CSysModule::getsym(const char *name) const
+{
+	return m_handle ? dlsym(m_handle, name) : nullptr;
+}
+#endif
+
+module_handle_t CSysModule::gethandle() const
+{
+	return m_handle;
+}
+
+uintptr_t CSysModule::getbase() const
+{
+	return m_base;
+}
+
+size_t CSysModule::getsize() const
+{
+	return m_size;
+}
+
+bool CSysModule::contain(void *addr) const
+{
+	return addr && uintptr_t(addr) >= m_base && uintptr_t(addr) < m_base + m_size;
+}
+
+const char *CSysModule::getloaderror()
+{
+#ifdef _WIN32
+	static char buf[1024];
+	FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, GetLastError(), MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPTSTR)&buf, sizeof(buf) - 1, nullptr);
+	return buf;
+#else
+	return dlerror();
+#endif
+}
